@@ -155,6 +155,34 @@ check("ÖFI-Parser akzeptiert Comscore und Rentrak bei unverändert strengem Tab
   assert.equal(extractOefiWeekendChartItems(oefiHtml().replace("Comscore", "Rentrak Unbekannt")).length, 0);
 });
 
+// Observed on https://filminstitut.at/charts, 2026-12-05:
+// the complete weekend table rendered rank 13 before rank 12. DOM order is
+// not the published rank; retain the explicit rank and all source guards.
+check("ÖFI-Parser ordnet vollständige Ränge unabhängig von der HTML-Reihenfolge", () => {
+  const html = oefiHtml();
+  const rows = [...html.matchAll(/<tr><td>[\s\S]*?<\/tr>/gu)].map((match) => match[0]);
+  assert.equal(rows.length, 15);
+  const swapped = [...rows.slice(0, 11), rows[12], rows[11], ...rows.slice(13)];
+  const shuffled = html.replace(rows.join(""), swapped.join(""));
+  assert.deepEqual(extractOefiWeekendChartItems(shuffled), extractOefiWeekendChartItems(html));
+  assert.deepEqual(extractOefiWeekendChartItems(html.replace(rows.join(""), [...rows].reverse().join(""))),
+    extractOefiWeekendChartItems(html));
+  // Visitor counts do not authorize assigning a different publisher rank.
+  const countsDiffer = extractOefiWeekendChartItems(shuffled.replace("<td>8800</td>", "<td>999999</td>"));
+  assert.equal(countsDiffer[12].sourcePosition, 13);
+  assert.equal(countsDiffer[12].title, "Kinotitel 13");
+  assert.equal(countsDiffer[12].weekendAdmissions, 999999);
+});
+
+check("ÖFI-Parser verwirft doppelte, fehlende und ungültige Ränge weiterhin vollständig", () => {
+  const html = oefiHtml();
+  for (const rank of ["12", "16", "0", "12.5", "fremd"]) {
+    assert.equal(extractOefiWeekendChartItems(html.replace("<td>13</td>", `<td>${rank}</td>`)).length, 0);
+  }
+  assert.equal(extractOefiWeekendChartItems(oefiHtml(14)).length, 0);
+  assert.equal(extractOefiWeekendChartItems(oefiHtml(16)).length, 0);
+});
+
 check("Netflix-Parser bindet den echten 8-Felder-Vertrag an die aktuelle AT-Woche", () => {
   const rows = extractNetflixAustriaWeeklyItems(netflixTsv(), { retrievedOn: "2026-08-27" });
   assert.equal(rows.length, 20);

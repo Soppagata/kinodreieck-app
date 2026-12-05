@@ -176,6 +176,7 @@ export function extractOefiWeekendChartItems(html) {
     "Rang", "Filmtitel", "Verleih", "Besuche Wochenende", "Besuche gesamt",
   ])) return Object.freeze([]);
   const rows = [];
+  const ranks = new Set();
   const body = table.match(/<tbody\b[^>]*>[\s\S]*?<\/tbody>/iu)?.[0] || "";
   for (const row of body.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/giu) || []) {
     const cells = (row.match(/<td\b[^>]*>[\s\S]*?<\/td>/giu) || []).map(visibleText);
@@ -184,8 +185,10 @@ export function extractOefiWeekendChartItems(html) {
     const title = text(cells[1]);
     const weekendAdmissions = germanInteger(cells[3]);
     const totalAdmissions = germanInteger(cells[4]);
-    if (rank !== rows.length + 1 || !title || title.length > 200
+    if (!Number.isInteger(rank) || rank < 1 || rank > ENTDECKEN_MIXED_MARKET_COUNTS.cinema
+        || ranks.has(rank) || !title || title.length > 200
         || weekendAdmissions === null || totalAdmissions === null) return Object.freeze([]);
+    ranks.add(rank);
     rows.push(Object.freeze({
       sourceItemId: `f_oefi-${hash64(`film|${normalizedTitle(title)}`)}`,
       title,
@@ -197,8 +200,10 @@ export function extractOefiWeekendChartItems(html) {
       url: OEFI_WEEKEND_CHART.listUrl,
     }));
   }
+  // The source can render complete ranks out of order (13 before 12).
+  // Sort by its explicit rank; never infer a rank from DOM or visitor counts.
   return rows.length === ENTDECKEN_MIXED_MARKET_COUNTS.cinema
-    ? Object.freeze(rows) : Object.freeze([]);
+    ? Object.freeze(rows.sort((left, right) => left.sourcePosition - right.sourcePosition)) : Object.freeze([]);
 }
 
 function netflixCollector(retrievedOn) {
