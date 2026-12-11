@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { BLOG_SAVE_INTENT } from "../lib/blogContract.js";
+import { BLOG_AUTHOR_MODE, BLOG_SAVE_INTENT } from "../lib/blogContract.js";
 import { BlogArticleCards } from "../components/blog/BlogArticleCards.jsx";
 import { BlogEditor } from "../components/blog/BlogEditor.jsx";
 import { BlogReader } from "../components/blog/BlogReader.jsx";
@@ -22,7 +22,12 @@ function saveNotice(result) {
   if (publicStatus === "unknown") return { kind: "warning", text: "Privat gespeichert. Ob die Veröffentlichung angekommen ist, wird geprüft." };
   if (publicStatus === "decision_required") return { kind: "warning", text: "Privat gespeichert. Vor der Veröffentlichung sind noch Referenzentscheidungen nötig." };
   if (publicStatus === "conflict") return { kind: "warning", text: "Privat gespeichert. Die öffentliche Fassung wurde inzwischen geändert." };
-  if (publicStatus === "published") return { kind: "success", text: "Privat gespeichert und anonym veröffentlicht." };
+  if (publicStatus === "published") {
+    const authorMode = result.publication.authorMode;
+    if (authorMode === BLOG_AUTHOR_MODE.ANONYMOUS) return { kind: "success", text: "Privat gespeichert und anonym veröffentlicht." };
+    if (authorMode === BLOG_AUTHOR_MODE.PROFILE) return { kind: "success", text: "Privat gespeichert und unter deinem Profilnamen veröffentlicht." };
+    return { kind: "success", text: "Privat gespeichert und veröffentlicht." };
+  }
   if (publicStatus === "updated") return { kind: "success", text: "Privat gespeichert und Veröffentlichung aktualisiert." };
   return { kind: "success", text: "Privat gespeichert." };
 }
