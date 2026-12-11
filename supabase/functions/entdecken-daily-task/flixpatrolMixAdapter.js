@@ -167,10 +167,21 @@ function checkedChart(value, spec, chartDate) {
       || chart.fresh !== true || !fetchedAt || !freshUntil || !items) return null;
   return Object.freeze({ ...chart, fetchedAt, freshUntil, items });
 }
+function isFreshYearless(cached) {
+  // A resolved identity can lack a year. The read RPC omits nullable fields.
+  return cached?.fresh === true && cached.status === "resolved" && cached.releaseYear == null;
+}
+function freshCoreFact(cached) {
+  // Vocabulary is checked and filtered later. Verify the core feed facts here.
+  return cached && normalizeEntdeckenFlixPatrolFact({
+    ...cached, genres: undefined, keywords: undefined,
+  }, { requireFresh: true });
+}
 function selectedChartRows(charts, titleById, publicItems, {
   reserveSourceId = null,
   reserveMediaType = null,
   reserveCount = 0,
+  yearlessPolicy = null,
 } = {}) {
   const seen = new Set();
   const identities = new Set(publicItems.map((item) => identityKey(item?.mediaType, item?.title)).filter(Boolean));
@@ -181,12 +192,30 @@ function selectedChartRows(charts, titleById, publicItems, {
        einen Folgelauf nicht blockieren, solange der Chart noch genug Titel hat. */
     const limit = spec.take + (spec.source.sourceId === reserveSourceId
       && spec.mediaType === reserveMediaType ? reserveCount : 0);
-    for (const item of chart.items) {
+    const head = chart.items.slice(0, spec.take);
+    const tail = chart.items.slice(spec.take);
+    const tailIds = new Set(tail.map((item) => item.sourceId));
+    let candidates = chart.items;
+    if (yearlessPolicy === "prepare" && head.some((item) => isFreshYearless(titleById.get(item.sourceId)))) {
+      // Prefer a usable checkpoint to requesting an unverified reserve. If
+      // none can fill the gap, the usual bounded title-fetch phase still runs.
+      const proven = tail.filter((item) => freshCoreFact(titleById.get(item.sourceId))?.mediaType === spec.mediaType);
+      const provenIds = new Set(proven.map((item) => item.sourceId));
+      candidates = [...head, ...proven, ...tail.filter((item) => !provenIds.has(item.sourceId))];
+    }
+    let yearlessGap = false;
+    for (const item of candidates) {
       const cached = titleById.get(item.sourceId);
       if (cached?.mediaType && cached.mediaType !== spec.mediaType) throw new Error("flixpatrol_mix_media_type_conflict");
       if (cached?.fresh === true && ["not_found", "incomplete_blocked"].includes(cached.status)) continue;
+      if (yearlessPolicy && isFreshYearless(cached)) {
+        if (selected.length < spec.take) yearlessGap = true;
+        continue;
+      }
       if (seen.has(item.sourceId)) continue;
-      const cachedFact = normalizeEntdeckenFlixPatrolFact(cached);
+      const replacement = yearlessGap && tailIds.has(item.sourceId) ? freshCoreFact(cached) : null;
+      if (yearlessPolicy === "final" && yearlessGap && tailIds.has(item.sourceId) && !replacement) continue;
+      const cachedFact = replacement || normalizeEntdeckenFlixPatrolFact(cached);
       const cachedIdentity = cachedFact ? identityKey(cachedFact.mediaType, cachedFact.title) : null;
       if (cachedIdentity && identities.has(cachedIdentity)) continue;
       seen.add(item.sourceId);
@@ -562,6 +591,7 @@ export function createFlixPatrolMixAdapter({
         reserveSourceId: ENTDECKEN_FLIXPATROL_SOURCES.netflix.sourceId,
         reserveMediaType: "series",
         reserveCount: 5,
+        yearlessPolicy: "prepare",
       } : {});
       const missing = selected.filter((row) => {
         const cached = titleById.get(row.sourceId);
@@ -576,7 +606,7 @@ export function createFlixPatrolMixAdapter({
       if (batchEnabled && format9) {
         titleRows = await readTitleRows(chartIds);
         titleById = new Map(titleRows.map((row) => [row.sourceId, row]));
-        selected = selectedChartRows(charts, titleById, publicEnvelope.items);
+        selected = selectedChartRows(charts, titleById, publicEnvelope.items, { yearlessPolicy: "final" });
       }
       const selectedIds = selected.map((row) => row.sourceId);
       titleRows = await readTitleRows(selectedIds);
