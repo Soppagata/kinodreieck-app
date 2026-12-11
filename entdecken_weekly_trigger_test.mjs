@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { reconcileEntdeckenAttempt } from "./tools/entdecken-ops-state.mjs";
 
 let checks = 0;
 function check(name, test) { test(); checks += 1; console.log(`✓ ${name}`); }
@@ -238,17 +239,94 @@ check("Parser akzeptiert nur providerfreie Refresh-/Haltezustaende", () => {
   assert.notEqual(runResponseParser("<!doctype html><title>Login</title>").status, 0);
 });
 
-check("Nur belegter Tageserfolg bleibt gruen; wirkungslose oder fehlgeschlagene Faelligkeit ist rot", () => {
-  const failedTerminal = triggerShell.match(/failed\)[\s\S]*?;;/)?.[0] || "";
-  assert.match(failedTerminal, /::error::Entdecken/u);
-  assert.match(failedTerminal, /exit 1/u);
-  assert.doesNotMatch(failedTerminal, /::warning::/u);
+check("Trigger trennt den gespeicherten Fehler vom unbestätigten Ausgang", () => {
+  assert.match(triggerShell, /failed\|readback_pending\) finish_uncertain "\$outcome"/);
+  assert.match(triggerShell, /producer_failure\)[\s\S]*?::error::Entdecken[\s\S]*?return 1/);
+  assert.match(triggerShell, /monitor_failure\)[\s\S]*?::warning::Entdecken/);
+  assert.match(triggerShell, /Ausgang blieb nach zwei reinen Leseprüfungen unbestätigt[\s\S]*?return 1/);
   assert.match(triggerShell, /not_due\) echo "Entdecken: vollstaendiger Fuenf-Bereiche-Stand/u);
   for (const status of ["outside_window", "in_progress", "held"]) {
     const branch = triggerShell.match(new RegExp(`${status}\\)[\\s\\S]*?;;`))?.[0] || "";
     assert.match(branch, /::error::Entdecken/u);
     assert.match(branch, /exit 1/u);
   }
+});
+
+// A committed save followed by a lost/readback-timeout response may recover
+// only from a new public claim and the same verified persisted generation.
+const startedAt = "2026-12-11T02:00:00Z";
+const day = "2026-12-11";
+const sourceIds = ["oefi", "netflix", "prime", "disney", "apple"];
+const readyRow = {
+  status: "ready", last_error_code: null, refreshed_on: day, valid_until: day,
+  last_attempt_on: day, last_public_attempt_at: "2026-12-11T02:00:09Z",
+  last_success_at: "2026-12-11T02:00:40Z", fence_token: 116, ready_fence_token: 116,
+};
+const verified = {
+  ok: true, status: "verified", fenceToken: 116,
+  feed: { format: 9, refreshedOn: day, validUntil: day, sourceIds },
+  provenance: { itemCount: 50, sourceCount: 5, rightsStatus: "owner_private", sourceIds },
+};
+async function reconcile(row, options = {}) {
+  const paths = [];
+  let retries = 0;
+  const status = await reconcileEntdeckenAttempt({
+    outcome: "response_lost", startedAt, ...options,
+    async wait() { retries += 1; },
+    async request(path) {
+      paths.push(path);
+      if (path.includes("/rpc/")) {
+        assert.equal(path, "/rest/v1/rpc/kd_entdecken_public_feed_readback?p_fence_token=116");
+        if (options.firstReadbackLost && retries === 0) throw new Error("lost readback");
+        return { ok: true, data: options.proof ?? verified };
+      }
+      assert.match(path, /^\/rest\/v1\/kd_entdecken_daily_feed\?/);
+      assert.ok(!path.includes("payload"));
+      return { ok: true, data: [row] };
+    },
+  });
+  return { status, paths, retries };
+}
+const recovered = await reconcile(readyRow, { outcome: "failed", failureReason: "storage_error", firstReadbackLost: true });
+const uncertain = await reconcile(readyRow, { proof: { ...verified, fenceToken: 117 } });
+const previous = await reconcile({ ...readyRow, last_public_attempt_at: "2026-12-11T01:58:00Z" });
+const durableError = await reconcile({ ...readyRow, status: "error", last_error_code: "source_error" }, { outcome: "failed" });
+const lateError = await reconcile({ ...readyRow, status: "error", last_error_code: "source_error",
+  last_failure_at: "2026-12-11T17:22:43Z" }, { outcome: "failed" });
+const realSourceError = await reconcile(readyRow, { outcome: "failed", failureReason: "source_error" });
+const expectedFeedMismatch = await reconcile(readyRow, { outcome: "readback_pending", expectedFeed: { format: 8 } });
+check("Verlorener Readback wiederholt nur die Lesebestätigung und verlangt denselben Fence", () => {
+  assert.equal(recovered.status, "confirmed_saved");
+  assert.equal(recovered.retries, 1);
+  assert.equal(recovered.paths.length, 4);
+  assert.equal(uncertain.status, "unverified");
+  assert.equal(expectedFeedMismatch.status, "unverified");
+  assert.equal(previous.status, "unverified");
+  assert.equal(previous.paths.length, 2);
+  assert.equal(realSourceError.status, "unverified");
+  assert.equal(durableError.status, "monitor_failure");
+  assert.equal(durableError.paths.length, 1);
+  assert.equal(lateError.status, "producer_failure");
+});
+
+check("Ein verlorener HTTP-Response startet keinen zweiten Producer-POST", () => {
+  const dir = mkdtempSync(join(tmpdir(), "kd-entdecken-trigger-shell-"));
+  const marker = join(dir, "post-count");
+  try {
+    writeFileSync(join(dir, "curl"), '#!/bin/bash\nprintf "post\\n" >> "$POST_MARKER"\nexit 28\n', { mode: 0o700 });
+    writeFileSync(join(dir, "node"), '#!/bin/bash\n[[ "$1" = tools/entdecken-ops-state.mjs && "$2" = response_lost ]] || exit 99\nprintf "%s" "$RECONCILIATION"\n', { mode: 0o700 });
+    for (const [result, exitCode] of [["confirmed_saved", 0], ["monitor_failure", 0], ["producer_failure", 1], ["unverified", 1]]) {
+      writeFileSync(marker, "");
+      const run = spawnSync("bash", ["-s"], {
+        input: triggerShell, encoding: "utf8",
+        env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, POST_MARKER: marker,
+          GITHUB_STEP_SUMMARY: join(dir, "summary"), RECONCILIATION: result,
+          SUPABASE_URL: "https://example.test", SUPABASE_SERVICE_ROLE_KEY: "synthetic-key" },
+      });
+      assert.equal(run.status, exitCode, result);
+      assert.equal(readFileSync(marker, "utf8"), "post\n");
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 check("Keep-alive nutzt nur den belegten Auth-Health-Vertrag", () => {

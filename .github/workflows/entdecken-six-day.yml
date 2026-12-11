@@ -13,11 +13,14 @@ jobs:
     # Staging ist bis zur Backend-Trennung der unbeaufsichtigte gemeinsame Ops-Scope.
     # Das geschützte production-Environment würde jeden natürlichen Lauf auf Approval stellen.
     environment: staging
-    timeout-minutes: 3
+    timeout-minutes: 4
     concurrency:
       group: kinodreieck-entdecken-daily
       cancel-in-progress: false
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Entdecken taeglich um 02 Uhr UTC faelligkeitsgeprueft anstossen
         timeout-minutes: 3
         env:
@@ -32,7 +35,31 @@ jobs:
 
           response_file="$(mktemp)"
           trap 'rm -f "$response_file"' EXIT
-          response_meta="$(
+          started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          finish_uncertain() {
+            local reconciliation
+            reconciliation="$(node tools/entdecken-ops-state.mjs "$1" "$started_at" "$response_file")"
+            case "$reconciliation" in
+              confirmed_saved)
+                echo "Entdecken: Producer-Antwort $1; Speicherung derselben Generation lesend bestätigt."
+                ;;
+              monitor_failure)
+                echo "::warning::Entdecken meldet $1; Fehler ist gespeichert. Der Private Ops Monitor meldet den Vorfall."
+                ;;
+              producer_failure)
+                echo "::error::Entdecken meldet $1; Fehler ist nach der täglichen Monitor-Karenz gespeichert."
+                echo "Entdecken: Producer-Antwort $1, Speicherprüfung $reconciliation." >> "$GITHUB_STEP_SUMMARY"
+                return 1
+                ;;
+              *)
+                echo "::error::Entdecken: $1; Ausgang blieb nach zwei reinen Leseprüfungen unbestätigt."
+                return 1
+                ;;
+            esac
+            echo "Entdecken: Producer-Antwort $1, Speicherprüfung $reconciliation." >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          if ! response_meta="$(
             curl --silent --show-error \
               --request POST \
               --connect-timeout 10 \
@@ -43,16 +70,23 @@ jobs:
               --header "apikey: ${SUPABASE_SERVICE_ROLE_KEY}" \
               --header "Authorization: Bearer ${SUPABASE_SERVICE_ROLE_KEY}" \
               --header "x-kd-entdecken-refresh: scheduled-24h-v1"
-          )"
+          )"; then
+            finish_uncertain response_lost
+            exit 0
+          fi
 
           http_status="${response_meta%% *}"
           content_type="${response_meta#* }"
-          if [ "$http_status" != "200" ] || [[ "$content_type" != application/json* ]]; then
+          if [[ "$http_status" == 5?? ]] || { [ "$http_status" = "200" ] && [[ "$content_type" != application/json* ]]; }; then
+            finish_uncertain response_lost
+            exit 0
+          fi
+          if [ "$http_status" != "200" ]; then
             echo "::error::Entdecken antwortete nicht mit HTTP 200 JSON (HTTP ${http_status})."
             exit 1
           fi
 
-          if ! outcome="$(node -e '
+          if outcome="$(node -e '
             const { readFileSync } = require("node:fs");
             let body;
             try { body = JSON.parse(readFileSync(process.argv[1], "utf8")); }
@@ -126,8 +160,10 @@ jobs:
               && body.feedReadback.providerRequests === 0;
             if (body.refresh.status === "refreshed" && body.status === "fresh"
                 && body.publicSourceRequests === (format9 ? 1 : 2) && body.sourceRequests >= (format9 ? 1 : 2)
-                && body.writes === 1 && fullMixReadbackValid) {
-              process.stdout.write("refreshed");
+                && body.writes === 1 && fullMixFeedValid) {
+              if (fullMixReadbackValid) process.stdout.write("refreshed");
+              else if (body.feedReadback == null) process.stdout.write("readback_pending");
+              else process.exit(4);
             } else if (body.refresh.status === "failed" && body.responseMode === "degraded"
                 && body.writes === 0) {
               process.stdout.write("failed");
@@ -142,6 +178,11 @@ jobs:
               process.stdout.write(body.refresh.status);
             } else process.exit(4);
           ' "$response_file")"; then
+            :
+          elif [ "$?" -eq 2 ]; then
+            finish_uncertain response_lost
+            exit 0
+          else
             echo "::error::Entdecken lieferte keinen gueltigen providerfreien Produktvertrag."
             exit 1
           fi
@@ -161,8 +202,5 @@ jobs:
               echo "::error::Entdecken: Claim blieb ohne belegten Tageserfolg gesperrt."
               exit 1
               ;;
-            failed)
-              echo "::error::Entdecken: Quellen-/Anreicherungsversuch endete degraded; kein Retry in diesem Fenster."
-              exit 1
-              ;;
+            failed|readback_pending) finish_uncertain "$outcome" ;;
           esac
