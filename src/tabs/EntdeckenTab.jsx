@@ -300,9 +300,16 @@ function RecommendationsView({
     ? "Serie" : "Film";
   const availabilityLabel = (entry) => entry.availability?.market === "cinema"
     ? "Kino Österreich"
-    : entry.availability?.service ? `${entry.availability.service} · Streaming`
+    : entry.offerServices?.length ? `Im Angebot bei ${entry.offerServices.join(", ")}`
+      : entry.chartServices?.length ? `In den Charts bei ${entry.chartServices.join(", ")}`
+      : entry.availability?.service ? `${entry.availability.service} · Streaming`
       : "Streaming Österreich";
-  const meta = (entry) => [availabilityLabel(entry), entry.year, mediaLabel(entry)].filter(Boolean).join(" · ");
+  const meta = (entry) => [
+    availabilityLabel(entry),
+    entry.offerServices?.length && entry.chartServices?.some(service => !entry.offerServices.includes(service))
+      ? `Charts: ${entry.chartServices.join(", ")}` : null,
+    entry.year, mediaLabel(entry),
+  ].filter(Boolean).join(" · ");
   const produktiv = runtimeConfig.appEnvironment === "production";
   const sourceLabel = (entry) => entry.sourceLabel || source(entry)?.sourceLabel || source(entry)?.domain || "Aktuelle Liste";
   const sourceStand = (entry) => {

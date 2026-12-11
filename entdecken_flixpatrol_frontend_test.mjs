@@ -204,6 +204,26 @@ dailyCheck("Erst ein eindeutiger lokaler Angebotsbeleg bestätigt den Netflix-Ti
   assert.equal(confirmed[0].externalIds.flixpatrol, record.sourceItemId);
 });
 
+const netflixFilm = dailyFeed.items[15];
+const catalogOffer = {
+  targetId: "watchmode:90002", title: netflixFilm.title, year: netflixFilm.releaseYear,
+  type: "film", externalIds: netflixFilm.externalIds, availabilityConfirmed: true, services: ["Prime Video"],
+};
+dailyCheck("Katalogangebot und Chartbeobachtung bleiben beim selben Werk unterscheidbar", () => {
+  const options = { webDiscoveryFeed: dailyFeed,
+    requireMetadata: false, catalogCandidates: [catalogOffer] };
+  const pick = selectedServices => publicDiscoveryCandidates({ ...options, selectedServices })
+    .find(card => card.sourceItemId === netflixFilm.sourceItemId);
+  assert.equal(pick(allServices).availability.service, "Prime Video");
+  assert.deepEqual(pick(allServices).chartServices, ["Netflix"]);
+  assert.equal(pick(["Netflix"]).availabilityConfirmed, false);
+  assert.equal(pick(["Prime Video"]).availabilityConfirmed, true);
+  assert.equal(pick(["Disney+"]), undefined);
+  const chartsOnly = publicDiscoveryCandidates({ ...options, selectedServices: ["Prime Video"], catalogCandidates: [] })
+    .find(card => card.sourceItemId === netflixFilm.sourceItemId);
+  assert.equal(chartsOnly, undefined);
+});
+
 // Render the actual tab, not a copy of its label/format switches.
 const [{ build }, { mkdtempSync, rmSync }, { join }, { pathToFileURL }, React,
   { renderToStaticMarkup }, { JSDOM }] = await Promise.all([
@@ -219,6 +239,27 @@ try {
     external: ["react", "react-dom"], logLevel: "warning",
   });
   const { EntdeckenTab } = await import(pathToFileURL(output).href);
+  for (const [services, expectedLabel] of [
+    [["Prime Video"], "Im Angebot bei Prime Video"],
+    [["Netflix"], "In den Charts bei Netflix"],
+    [allServices, "Charts: Netflix"],
+  ]) {
+    const offerView = renderToStaticMarkup(React.createElement(EntdeckenTab, {
+      selectedServices: services, webDiscoveryFeed: dailyFeed,
+      calendarDay: day,
+      streamingDiscover: { region: "AT", titel: [{
+        titel: netflixFilm.title, jahr: netflixFilm.releaseYear, typ: "film", watchmode_id: 90002,
+        flixpatrol_id: netflixFilm.sourceItemId, dienste: ["Prime Video"],
+      }] },
+    }));
+    const offerDom = new JSDOM(offerView);
+    const matchingCards = [...offerDom.window.document.querySelectorAll(".kd-entdecken-neutral")]
+      .filter(card => card.querySelector("h3").textContent === netflixFilm.title);
+    assert.equal(matchingCards.length, 1);
+    assert.ok(matchingCards[0].textContent.includes(expectedLabel));
+    assert.doesNotMatch(matchingCards[0].textContent, /Im Angebot bei Netflix/);
+    offerDom.window.close();
+  }
   for (const current of [feed, dailyFeed]) {
     const html = renderToStaticMarkup(React.createElement(EntdeckenTab, {
       selectedServices: allServices, webDiscoveryFeed: current, calendarDay: day,
