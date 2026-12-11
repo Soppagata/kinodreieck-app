@@ -50,13 +50,37 @@ function createHarness({
   legacyFormat8Conflict = false,
   mismatchedGenre = false,
   manyKeywords = false,
+  primeSeriesMissingYear = null,
+  warmPrimeSeriesRankEight = false,
+  shortPrimeSeries = false,
+  priorPrimeSeriesRankFour = null,
 } = {}) {
   const charts = new Map();
   const titles = new Map();
   const vocabulary = new Map();
+  const primeSeriesRankFour = titleId(4, 4);
+  const primeSeriesRankEight = titleId(4, 8);
+  const seriesCacheRow = (id, fields = {}) => ({
+    sourceId: id, title: `Daily ${id.slice(4)}`, mediaType: "series", status: "resolved", fresh: true,
+    releaseYear: 2020, checkedAt, freshUntil: "2026-09-12T02:00:00.000Z",
+    sourceUrl: `https://flixpatrol.com/title/${id.toLowerCase()}/`, ...fields,
+  });
+  if (warmPrimeSeriesRankEight) {
+    for (const rank of [6, 7]) {
+      const sourceId = titleId(4, rank);
+      titles.set(sourceId, { sourceId, mediaType: "series", status: "unresolved", fresh: true });
+    }
+    titles.set(primeSeriesRankEight, seriesCacheRow(primeSeriesRankEight));
+  }
+  if (priorPrimeSeriesRankFour === "unresolved") {
+    titles.set(primeSeriesRankFour, { sourceId: primeSeriesRankFour, mediaType: "series", status: "unresolved", fresh: true });
+  }
+  if (priorPrimeSeriesRankFour === "stale") {
+    titles.set(primeSeriesRankFour, seriesCacheRow(primeSeriesRankFour, { releaseYear: null, fresh: false }));
+  }
   const counts = {
     chart: 0, batch: 0, single: 0, genre: 0, keyword: 0,
-    titleReads: [], savedTitles: 0, savedMisses: 0, failures: 0,
+    titleReads: [], titleRequests: [], savedTitles: 0, savedMisses: 0, failures: 0,
   };
   const chartNumbers = new Map();
   const client = {
@@ -67,13 +91,14 @@ function createHarness({
       const number = chartNumbers.get(key);
       const mediaType = chartType === "movies" ? "film" : "series";
       return { operationId: `00000000-0000-4000-8000-${String(number).padStart(12, "0")}`, providerRequests: 1,
-        items: Array.from({ length: 10 }, (_, index) => ({ sourceId: titleId(number, index + 1), mediaType,
+        items: Array.from({ length: shortPrimeSeries && number === 4 ? 5 : 10 }, (_, index) => ({ sourceId: titleId(number, index + 1), mediaType,
           ranking: index + 1, rankingLast: null, value: 10 - index, valueLast: null, daysTotal: 1,
           providerUpdatedAt: `${date}T01:00:00Z` })) };
     },
     async fetchTitle() { counts.single += 1; throw new Error("single fallback forbidden"); },
     async fetchTitles({ sourceIds, mediaTypes, mediaTypeConflictPolicy }) {
       counts.batch += 1;
+      counts.titleRequests.push([...sourceIds]);
       assert.equal(mediaTypeConflictPolicy, legacyFormat8Conflict ? undefined : "separate");
       if (legacyFormat8Conflict) throw Object.assign(new Error("strict format 8 conflict"), {
         code: "FLIXPATROL_INVALID_RESPONSE", providerRequests: 1,
@@ -92,7 +117,9 @@ function createHarness({
         }
         return [{
           sourceId, mediaType: mediaTypes[index], title: `Daily ${sourceId.slice(4)}`,
-          premiere: "2020-01-01", releaseYear: 2020, premiereOnline: null, runtimeMinutes: 100,
+          premiere: sourceId === primeSeriesRankFour && primeSeriesMissingYear ? null : "2020-01-01",
+          releaseYear: sourceId === primeSeriesRankFour && primeSeriesMissingYear ? null : 2020,
+          premiereOnline: null, runtimeMinutes: 100,
           imdbNumericId: null, imdbId: null, tmdbId: String(5000 + counts.savedTitles + index),
           countryId: null, companyId: null,
           genreId: mediaTypes[index] === "film" ? filmGenreId : seriesGenreId,
@@ -136,7 +163,7 @@ function createHarness({
         queryContext, checkedAt, retrievedOn: today, isoWeek: "2026-W37", items: legacyItems };
     },
   };
-  const adapter = createFlixPatrolMixAdapter({
+  const newAdapter = () => createFlixPatrolMixAdapter({
     publicAdapter: legacyFormat8Conflict ? legacyPublicAdapter
       : { mode: "public-mix", async search() { throw new Error("weekly Netflix forbidden"); } },
     dailyPublicAdapter: publicAdapter, client, now: () => checkedAt,
@@ -148,7 +175,11 @@ function createHarness({
       counts.titleReads.push(ids.length);
       return { ok: true, items: ids.flatMap((id) => {
         const row = titles.get(id); if (!row) return [];
-        return [{ ...row,
+        const projected = { ...row };
+        // Production titles_read uses jsonb_strip_nulls; keep a second case for
+        // readers which explicitly represent the nullable column as null.
+        if (primeSeriesMissingYear === "omitted" && projected.releaseYear === null) delete projected.releaseYear;
+        return [{ ...projected,
           genres: row.genreId && vocabulary.has(row.genreId)
             ? [{ id: row.genreId, name: vocabulary.get(row.genreId).name }] : [],
           keywords: row.keywordId && vocabulary.has(row.keywordId)
@@ -175,7 +206,7 @@ function createHarness({
     saveVocabulary: async (row) => { vocabulary.set(row.sourceId, row); return { ok: true }; },
     recordFailure: async () => { counts.failures += 1; return { ok: true }; },
   });
-  return { adapter, counts };
+  return { adapter: newAdapter(), newAdapter, counts };
 }
 
 const query = createEntdeckenWeeklyQueryContext(today, "2026-W37");
@@ -203,6 +234,65 @@ const evaluated = evaluateEntdeckenFlixPatrolResponse(envelope, sources, { retri
 assert.equal(evaluated.ok, true);
 assert.equal(evaluated.feed.format, 9);
 assert.equal(validateEntdeckenDailyFeed(evaluated.feed).ok, true);
+
+const primeSeriesFrom = (result) => result.items.filter((item) =>
+  item.sourceId === "chart:flixpatrol-prime-at" && item.mediaType === "series");
+for (const missingYearShape of ["omitted", "null"]) {
+  const scenario = createHarness({ primeSeriesMissingYear: missingYearShape, warmPrimeSeriesRankEight: true });
+  const start = () => scenario.adapter.search(query, { retrievedOn: today, claimedIsoWeek: "2026-W37" });
+  const coldPrime = await start();
+  assert.equal(coldPrime.items.length, 50);
+  assert.deepEqual(primeSeriesFrom(coldPrime).map((item) => item.popularity.rank), [1, 2, 3, 5, 8]);
+  const publishedPrime = evaluateEntdeckenFlixPatrolResponse(coldPrime, sources, {
+    retrievedOn: today, claimedIsoWeek: "2026-W37",
+  });
+  assert.equal(publishedPrime.ok, true);
+  assert.equal(validateEntdeckenDailyFeed(publishedPrime.feed).ok, true);
+  assert.equal(scenario.counts.chart, 7);
+  assert.equal(scenario.counts.batch, 4);
+  assert.equal(scenario.counts.single, 0);
+  assert.equal(scenario.counts.savedTitles, 40);
+  assert.equal(scenario.counts.savedMisses, 0);
+  const queriedPrimeTitles = scenario.counts.titleRequests.flat();
+  assert(queriedPrimeTitles.includes(titleId(4, 4)));
+  assert(![6, 7, 8].some((rank) => queriedPrimeTitles.includes(titleId(4, rank))));
+  const warmPrime = await start();
+  assert.deepEqual(warmPrime.items, coldPrime.items);
+  assert.equal(scenario.counts.chart, 7);
+  assert.equal(scenario.counts.batch, 4);
+  assert.equal(scenario.counts.single, 0);
+}
+const noPrimeFallback = createHarness({ primeSeriesMissingYear: "omitted", shortPrimeSeries: true });
+await assert.rejects(noPrimeFallback.adapter.search(query, { retrievedOn: today, claimedIsoWeek: "2026-W37" }),
+  /flixpatrol_mix_unique_scope_unproven/);
+assert.equal(noPrimeFallback.counts.chart, 7);
+assert.equal(noPrimeFallback.counts.batch, 4);
+assert.equal(noPrimeFallback.counts.single, 0);
+
+// The cold invocation must never exceed its own four-batch cap. Its charts
+// and checkpoints persist, so a new invocation can resolve the next rank.
+const coldPrimeFallback = createHarness({ primeSeriesMissingYear: "omitted" });
+await assert.rejects(coldPrimeFallback.adapter.search(query, { retrievedOn: today, claimedIsoWeek: "2026-W37" }),
+  /flixpatrol_mix_unique_scope_unproven/);
+assert.equal(coldPrimeFallback.counts.chart, 7);
+assert.equal(coldPrimeFallback.counts.batch, 4);
+assert.equal(coldPrimeFallback.counts.single, 0);
+const retryPrime = await coldPrimeFallback.newAdapter().search(query, { retrievedOn: today, claimedIsoWeek: "2026-W37" });
+assert.equal(retryPrime.items.length, 50);
+assert.deepEqual(primeSeriesFrom(retryPrime).map((item) => item.popularity.rank), [1, 2, 3, 5, 6]);
+assert.equal(coldPrimeFallback.counts.chart, 7);
+assert.equal(coldPrimeFallback.counts.batch, 5);
+assert.equal(coldPrimeFallback.counts.single, 0);
+assert.deepEqual(coldPrimeFallback.counts.titleRequests.at(-1), [titleId(4, 6)]);
+
+for (const priorPrimeSeriesRankFour of ["unresolved", "stale"]) {
+  const revalidated = createHarness({ priorPrimeSeriesRankFour });
+  const result = await revalidated.adapter.search(query, { retrievedOn: today, claimedIsoWeek: "2026-W37" });
+  assert.deepEqual(primeSeriesFrom(result).map((item) => item.popularity.rank), [1, 2, 3, 4, 5]);
+  assert.equal(revalidated.counts.batch, 4);
+  assert.equal(revalidated.counts.single, 0);
+}
+
 assert.equal(validateWebDiscoveryFeed(evaluated.feed).ok, true);
 assert.deepEqual([...evaluated.feed.sourceIds].sort(), [...ENTDECKEN_FLIXPATROL_DAILY_SOURCE_IDS].sort());
 const readback = normalizeEntdeckenPublicPersistenceReadback({
@@ -301,4 +391,4 @@ assert.equal(boundedVocabulary.counts.keyword, 1);
 assert.equal(boundedEnvelope.items.filter((item) => item.genres.some((name) => name.startsWith("Keyword "))).length, 10);
 assert.equal(boundedVocabulary.adapter.telemetry().flixpatrolKeywordRequests, 1);
 
-console.log("Entdecken FlixPatrol Batch/Format 9: 57 checks passed");
+console.log("Entdecken FlixPatrol Batch/Format 9: 107 checks passed");
