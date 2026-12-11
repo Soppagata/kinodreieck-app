@@ -2,7 +2,11 @@
    Die Funktionen kennen weder React noch die mitgelieferten JSON-Beilagen und
    lassen sich deshalb unabhängig vom Browser testen und wiederverwenden. */
 
-import { matchFilm, score } from "./match.js";
+import { norm, score } from "./match.js";
+import {
+  externeTitelKennungen, externesReferenzjahr, ordneExternenTitelZu, pruefeExterneTitelIdentitaet,
+} from "./externalTitleIdentity.js";
+import { normalisiereTyp } from "./typen.js";
 import { hatPhysischeQuelle } from "./quellen.js";
 import { heileRotlinks } from "./artikel.js";
 import { kanonischeStabileId } from "./mediathekSelection.js";
@@ -28,22 +32,131 @@ export function baueRefUniversum(master, mustwatch) {
   ];
 }
 
+const typVonWerk = (werk) => normalisiereTyp(werk?.typ);
+const kinoId = (wert) => (typeof wert === "string" || Number.isSafeInteger(wert))
+  && /^[1-9]\d{0,14}$/u.test(String(wert).trim()) ? String(wert).trim() : null;
+const gleicherName = (a, b) => [norm(a?.titel), norm(a?.originaltitel)].some(
+  (name) => name && [norm(b?.titel), norm(b?.originaltitel)].includes(name),
+);
+const jahreWidersprechen = (a, b) => {
+  const links = externesReferenzjahr(a), rechts = externesReferenzjahr(b);
+  return links !== null && rechts !== null && links !== rechts;
+};
+const idsWidersprechen = (a, b) => {
+  const links = externeTitelKennungen(a), rechts = externeTitelKennungen(b);
+  return Object.keys(links).some((feld) => rechts[feld] && links[feld] !== rechts[feld]);
+};
+const eindeutigeBestandsId = (film, master) => {
+  const id = kanonischeStabileId(film);
+  return id !== null && master.filter((f) => kanonischeStabileId(f) === id).length === 1;
+};
+
+/* Gemeinsame, konservative Entscheidung für die zwei persönlichen Wege:
+   Kino-Bearbeitungsziel und Paketübernahme. Kein Fuzzy- oder Reihenfolge-
+   Fallback. Ein Titelabgleich braucht belegten Typ und genaues Bezugsjahr. */
+export function ordneSammlungsWerkZu(werk, master = []) {
+  const bestand = Array.isArray(master) ? master.filter(Boolean) : [];
+  const vergleich = { ...werk, typ: typVonWerk(werk) };
+  const ungeklaert = { status: "ambiguous" };
+  const konflikt = { status: "conflict" };
+  const ohneTreffer = { status: "unmatched" };
+  const treffer = (film) => eindeutigeBestandsId(film, bestand)
+    ? { status: "matched", match: film } : ungeklaert;
+
+  // Musik/Sonstiges haben keine Film-/Serienkennungen. Nur eine eindeutige
+  // exakte Entsprechung innerhalb des Typs ist ein vorhandenes Werk.
+  if (!["film", "serie"].includes(vergleich.typ)) {
+    const gleich = bestand.filter((f) => typVonWerk(f) === vergleich.typ
+      && gleicherName(vergleich, f) && !jahreWidersprechen(vergleich, f));
+    if (gleich.length !== 1) return gleich.length ? ungeklaert : ohneTreffer;
+    return externesReferenzjahr(vergleich) === externesReferenzjahr(gleich[0])
+      ? treffer(gleich[0]) : ungeklaert;
+  }
+
+  const programmId = vergleich.typ === "film" ? kinoId(vergleich.film_at_id) : null;
+  if (programmId) {
+    const idTreffer = bestand.filter((f) => kinoId(f.film_at_id) === programmId);
+    if (idTreffer.length > 1) return ungeklaert;
+    if (idTreffer.length === 1) {
+      const film = idTreffer[0];
+      // Eine echte film.at-Verknüpfung braucht kein lesbares Titelalias,
+      // bekommt aber keinen Vorrang vor widersprechender Werk-Evidenz.
+      const externeIds = externeTitelKennungen(vergleich);
+      const namensraeume = Object.keys(externeIds);
+      const konkurrierendeId = namensraeume.length && bestand.some((f) => {
+        if (f === film) return false;
+        const eigeneIds = externeTitelKennungen(f);
+        return namensraeume.some((feld) => externeIds[feld] === eigeneIds[feld]);
+      });
+      if (typVonWerk(film) !== "film" || jahreWidersprechen(vergleich, film)
+          || idsWidersprechen(vergleich, film) || konkurrierendeId) {
+        return konflikt;
+      }
+      return treffer(film);
+    }
+  }
+
+  const kandidaten = bestand.map((f) => ({ ...f, typ: typVonWerk(f) }));
+  const entscheidung = ordneExternenTitelZu(vergleich, kandidaten);
+  if (entscheidung.status === "ambiguous" || entscheidung.status === "conflict") return entscheidung;
+  if (entscheidung.status === "matched") {
+    const film = bestand[kandidaten.indexOf(entscheidung.match)];
+    if (programmId && kinoId(film.film_at_id) && kinoId(film.film_at_id) !== programmId) return konflikt;
+    if (entscheidung.matchedBy !== "strong-id" && (!gleicherName(vergleich, film)
+      || kandidaten.some((f) => f !== entscheidung.match && f.typ === vergleich.typ
+        && pruefeExterneTitelIdentitaet(vergleich, f).reason === "identity-evidence-missing"))) {
+      return ungeklaert;
+    }
+    return treffer(film);
+  }
+
+  // Verwandter Eintrag ohne notwendige Belege ist weder sicher derselbe
+  // noch sicher ein neues Werk (wichtig bei der Paket-Vorschau).
+  return kandidaten.some((f) => f.typ === vergleich.typ
+    && pruefeExterneTitelIdentitaet(vergleich, f).reason === "identity-evidence-missing")
+    ? ungeklaert : ohneTreffer;
+}
+
+export function ordneKinoprogrammFilmZu(programmFilm, master) {
+  return ordneSammlungsWerkZu({
+    ...programmFilm, titel: programmFilm?.t, originaltitel: programmFilm?.ot,
+    jahr: programmFilm?.j, typ: "film",
+  }, master);
+}
+
+/* Explizites Verknüpfen darf einen übersetzten Filmtitel bestätigen, aber
+   keine fremde ID überschreiben, keine Serie anfassen und keinen bereits
+   anders belegten Programmeintrag umhängen. */
+export function darfKinoManuellVerknuepfen(programmFilm, film, master) {
+  const programmId = kinoId(programmFilm?.film_at_id);
+  const filmId = kinoId(film?.film_at_id);
+  const bestand = Array.isArray(master) ? master.filter(Boolean) : [];
+  return !!programmId && typVonWerk(film) === "film"
+    && (!filmId || filmId === programmId)
+    && !jahreWidersprechen({ jahr: programmFilm?.j }, film) && !idsWidersprechen(programmFilm, film)
+    && bestand.includes(film) && eindeutigeBestandsId(film, bestand)
+    && !bestand.some((f) => f !== film && (kinoId(f.film_at_id) === programmId
+      || (typVonWerk(f) === "film" && !kinoId(f.film_at_id)
+        && externesReferenzjahr(f) === externesReferenzjahr(film)
+        && norm(f.titel) === norm(film.titel)
+        && norm(f.originaltitel || f.titel) === norm(film.originaltitel || film.titel))));
+}
+
+export function kinoIdFuerNeuenEintrag(programmFilm, master) {
+  const programmId = kinoId(programmFilm?.film_at_id);
+  return programmId && !(master || []).some((f) => kinoId(f?.film_at_id) === programmId)
+    ? (typeof programmFilm.film_at_id === "number" ? programmFilm.film_at_id : programmId) : null;
+}
+
 export function baueKinoMatches(programm, master) {
   if (!programm?.filme || !master) {
     return { matched: [], rest: programm?.filme || [] };
   }
-  const nachFilmAtId = new Map(
-    master.filter((film) => film.film_at_id).map((film) => [film.film_at_id, film]),
-  );
   const matched = [];
   const rest = [];
   for (const programmFilm of programm.filme) {
-    const film = (programmFilm.film_at_id && nachFilmAtId.get(programmFilm.film_at_id))
-      || matchFilm(programmFilm.t, programmFilm.j, master)
-      || (programmFilm.ot && programmFilm.ot !== programmFilm.t
-        ? matchFilm(programmFilm.ot, programmFilm.j, master)
-        : null);
-    if (film) matched.push({ prog: programmFilm, film });
+    const zuordnung = ordneKinoprogrammFilmZu(programmFilm, master);
+    if (zuordnung.status === "matched") matched.push({ prog: programmFilm, film: zuordnung.match });
     else rest.push(programmFilm);
   }
   const besitzRang = (film) => (hatPhysischeQuelle(film.quelle) ? 0 : 1);
@@ -70,8 +183,8 @@ export function planeMustwatchSprung(verknuepfung, eintrag, master) {
   const ref = verknuepfung?.id;
   if (ziel === "master") return { bereich: "mediathek", fokus: ref };
   if (ziel === "programm") {
-    const film = (master || []).find((f) =>
-      f.film_at_id != null && String(f.film_at_id) === String(ref));
+    const zuordnung = ordneKinoprogrammFilmZu({ film_at_id: ref }, master);
+    const film = zuordnung.status === "matched" ? zuordnung.match : null;
     return {
       bereich: "kino",
       zeigeAlles: true,
