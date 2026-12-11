@@ -50,6 +50,15 @@ import { radarViennaDay } from "./src/lib/radarNews.js";
 import { formatPresentationDate } from "./src/lib/presentationDate.js";
 import "./radar_websearch_mvp_test.mjs";
 
+// This suite uses the dated 2026-08-29 facts snapshot. Keep its fixture
+// clock inside that snapshot's validity; production expiry checks stay intact.
+const OriginalDate = globalThis.Date;
+const FIXTURE_NOW = OriginalDate.parse("2026-08-29T18:00:00.000Z");
+globalThis.Date = class extends OriginalDate {
+  constructor(...args) { super(...(args.length ? args : [FIXTURE_NOW])); }
+  static now() { return FIXTURE_NOW; }
+};
+try {
 let checks = 0;
 let act = async (callback) => callback();
 let tick = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -1475,3 +1484,7 @@ console.log("ENTDECKEN-PHASE3-TEST BESTANDEN");
 // Die bestehende Gesamtsuite prueft auch den dienstgefilterten 50er-Pool.
 await import("./entdecken_abos_test.mjs");
 await import("./entdecken_kino_availability_test.mjs");
+
+} finally {
+  globalThis.Date = OriginalDate;
+}
