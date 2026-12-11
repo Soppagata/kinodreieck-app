@@ -671,6 +671,23 @@ function sourceItemSeen(item, master, catalogCandidates, annotation = item?.wiki
   });
 }
 
+// A chart observation and a catalog offer can refer to different services for the same work.
+function dailyStreamingProjection(item, local, selectedServices) {
+  const allows = service => selectedServices == null
+    || serviceAllowedDiscoveryEntry({ services: [service] }, selectedServices);
+  const chartService = item.availability.service;
+  const chartServices = Object.freeze(allows(chartService) ? [chartService] : []);
+  const offers = Object.freeze(local?.availabilityConfirmed === true
+    ? uniqueText(list(local.services).filter(allows)) : []);
+  return {
+    chartServices, offerServices: offers,
+    availabilityConfirmed: offers.length > 0,
+    availability: Object.freeze({ region: "AT", market: "streaming",
+      service: offers[0] || chartServices[0] || null, licenseTypes: Object.freeze([]) }),
+    services: Object.freeze(uniqueText([...offers, ...chartServices])),
+  };
+}
+
 /* Der Quellenpool belegt Quellenschluessel, Typ, Popularitaet und Marktstatus.
    Wikidata beziehungsweise ein eindeutiger lokaler ID-/Titel-Jahr-Typ-Match
    duerfen Metadaten ergaenzen. Quellenrang bleibt niemals Passungsgrund. */
@@ -741,6 +758,8 @@ export function publicDiscoveryCandidates({
       popularity: Object.freeze({ ...(item.popularity || {
         metric: "source-chart-rank", rank: item.sourcePosition, measuredOn: item.listDate, value: null,
       }) }),
+      ...(checked.value.format === 9 && availability.market === "streaming"
+        ? dailyStreamingProjection(item, local, selectedServices) : {}),
       year: facts?.releaseYear ?? local?.year ?? null,
       type: item.mediaType,
       description: text(local?.description ?? local?.beschreibung) || null,
@@ -840,6 +859,8 @@ export function webDiscoveryFeedCards({
         popularity: Object.freeze({ ...(item.popularity || {
           metric: "source-chart-rank", rank: item.sourcePosition, measuredOn: item.listDate, value: null,
         }) }),
+        ...(checked.value.format === 9 && availability.market === "streaming"
+          ? dailyStreamingProjection(item, local, null) : {}),
         externalEvidence: Object.freeze([
           sourceEvidence(item),
           ...list(enriched?.evidenceUrls).map((url) => Object.freeze({
@@ -1058,6 +1079,8 @@ export function createEntdeckenRecommendations({
        Der Inhaltsabgleich des gemischten Rankings bleibt dabei erhalten. */
     const ranked = Object.freeze(rankedRaw.filter((entry) => entry.reasons.length > 0).map((entry) => Object.freeze({
       ...entry,
+      offerServices: poolById.get(entry.targetId)?.offerServices,
+      chartServices: poolById.get(entry.targetId)?.chartServices,
       description: poolById.get(entry.targetId)?.description || null,
       descriptionEvidence: poolById.get(entry.targetId)?.descriptionEvidence || null,
       titleFacts: poolById.get(entry.targetId)?.titleFacts || null,

@@ -9,12 +9,11 @@ import { PRIVATE_OPS_FLAG_MATRICES } from "./tools/private-ops-check.mjs";
 
 const read = (path) => readFileSync(path, "utf8");
 
-test("Entdecken meldet ausgebliebene Aktualisierung rot und benennt alle Ergebniszustaende", () => {
+test("Entdecken delegiert nur bestätigte Fachfehler und bewahrt eigenständige Fehlschläge", () => {
   const workflow = read(".github/workflows/entdecken-six-day.yml");
-  const failedBranch = workflow.match(/failed\)[\s\S]*?;;/)?.[0] || "";
-  assert.match(failedBranch, /::error::Entdecken/);
-  assert.match(failedBranch, /exit 1/);
-  assert.doesNotMatch(failedBranch, /::warning::/);
+  assert.match(workflow, /failed\|readback_pending\) finish_uncertain/);
+  assert.match(workflow, /monitor_failure\)[\s\S]*?::warning::Entdecken/);
+  assert.match(workflow, /producer_failure\)[\s\S]*?::error::Entdecken[\s\S]*?return 1/);
   for (const code of ["not_due", "outside_window", "in_progress", "held"]) {
     assert.match(workflow, new RegExp(`${code}\\)`));
   }
@@ -61,7 +60,8 @@ test("Private Ops bindet exakte, fail-closed ausgewählte Umgebungsmatrizen", ()
   const workflow = read(".github/workflows/private-ops-monitor.yml");
   assert.match(checker, /EXPECTED_MATRIX_NOT_CONFIGURED/);
   assert.match(checker, /FLAG_MATRIX_MISMATCH/);
-  assert.match(checker, /kd_entdecken_daily_feed\?select=status,refreshed_on,valid_until,last_attempt_on,last_error_code,payload/);
+  assert.match(checker, /ENTDECKEN_STATE_PATH/);
+  assert.match(read("tools/entdecken-ops-state.mjs"), /kd_entdecken_daily_feed\?select=/);
   assert.match(checker, /GITHUB_STEP_SUMMARY/);
   assert.doesNotMatch(checker, /items\.length\s*[!=]==?\s*(?:25|50)|sourceIds\.length\s*[!=]==?\s*(?:2|5)/);
   assert.match(workflow, /KD_MONITOR_ENVIRONMENT:\s*staging/);

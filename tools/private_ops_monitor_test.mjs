@@ -4,6 +4,7 @@
 import { readFileSync } from "node:fs";
 import {
   formatPrivateOpsGitHub,
+  monitorIncidentTransition,
   PRIVATE_OPS_FLAG_MATRICES,
   runPrivateOpsCheck as runPrivateOpsCheckAtTime,
 } from "./private-ops-check.mjs";
@@ -321,7 +322,7 @@ check("Feedfehler nennt letzte Versuchs- und Bestandsdaten ohne Payload", feedEr
 const expiredFeedRun = await runPrivateOpsCheck({ env: BASIS_ENV, now: () => new Date("2026-09-16T12:00:00Z"), fetchImpl: createFetchMock((url) => {
   if (url.includes("/rest/v1/kd_entdecken_daily_feed")) return fakeAntwort(200, [{
     status: "ready", refreshed_on: "2026-09-09", valid_until: "2026-09-15",
-    last_attempt_on: "2026-09-09", last_error_code: null,
+    last_attempt_on: "2026-09-16", last_error_code: null,
     payload: { format: 19, sourceIds: ["source:a", "source:b", "source:c"] },
   }]);
   return okFetch(url);
@@ -346,7 +347,7 @@ check("leerer Quellenvertrag wird fail-closed statt über 25/50-Annahmen bewerte
 const refreshingFeedRun = await runPrivateOpsCheck({ env: BASIS_ENV, fetchImpl: createFetchMock((url) => {
   if (url.includes("/rest/v1/kd_entdecken_daily_feed")) return fakeAntwort(200, [{
     status: "refreshing", refreshed_on: "2026-09-09", valid_until: "2026-09-15",
-    last_attempt_on: "2026-09-09", last_error_code: null,
+    last_attempt_on: "2026-09-09", last_error_code: null, lease_expires_at: "2026-09-09T12:01:00Z",
     payload: { format: 7, sourceIds: ["source:a"] },
   }]);
   return okFetch(url);
@@ -354,6 +355,51 @@ const refreshingFeedRun = await runPrivateOpsCheck({ env: BASIS_ENV, fetchImpl: 
 check("laufender Feedrefresh bleibt sichtbare Warnung ohne falschen Fehler",
   refreshingFeedRun.reports.find((entry) => entry.id === "entdecken_feed")?.code === "FEED_REFRESHING"
   && refreshingFeedRun.critical.includes("entdecken_feed") === false && refreshingFeedRun.ok === true);
+
+const storedRow = (await (await okFetch("/rest/v1/kd_entdecken_daily_feed")).json())[0];
+const checkState = (time, row, overrides = {}) => runPrivateOpsCheck({
+  now: () => new Date(time),
+  env: { ...BASIS_ENV, ...overrides.env },
+  fetchImpl: createFetchMock((url) => {
+    if (url.includes("/rest/v1/kd_entdecken_daily_feed")) return fakeAntwort(200, [row]);
+    if (url.includes("/rest/v1/kd_radar_daily_runs")) return fakeAntwort(200, overrides.radarRuns ?? []);
+    if (overrides.badBuild && url.endsWith("/build-meta.json")) return fakeAntwort(200, { buildVersion: "different" });
+    return okFetch(url);
+  }),
+});
+const priorDay = { ...storedRow, last_attempt_on: "2026-09-08", refreshed_on: "2026-09-08" };
+const inGrace = await checkState("2026-09-09T05:22:59Z", priorDay);
+const missed = await checkState("2026-09-09T05:23:00Z", priorDay);
+check("Fehlender Producer wird erst nach der Karenz zum Vorfall",
+  inGrace.ok && missed.reports.find((entry) => entry.id === "entdecken_feed")?.code === "FEED_PRODUCER_MISSING"
+  && missed.critical.includes("entdecken_feed"));
+const expiredLease = await checkState("2026-09-09T05:23:00Z", {
+  ...storedRow, status: "refreshing", lease_expires_at: "2026-09-09T05:22:59Z", fence_token: 115,
+});
+check("Abgelaufene Lease bleibt kritisch und ist an den Versuch gebunden",
+  expiredLease.reports.find((entry) => entry.id === "entdecken_feed")?.code === "FEED_LEASE_EXPIRED"
+  && expiredLease.incidents["entdecken:attempt:115"] === "entdecken_feed");
+const fallen = { ...storedRow, status: "error", last_error_code: "storage_error", fence_token: 116 };
+const firstIncident = await checkState("2026-09-09T05:23:01Z", fallen);
+const repeatedIncident = await checkState("2026-09-09T05:24:01Z", fallen, { badBuild: true });
+const opened = monitorIncidentTransition([], firstIncident.incidents);
+const repeated = monitorIncidentTransition(opened.open, repeatedIncident.incidents);
+const nextIncident = monitorIncidentTransition([], firstIncident.incidents);
+check("Lokales Meldemodell meldet einen Fence einmal und lässt unabhängigen Buildfehler rot",
+  opened.notify[0] === "entdecken:attempt:116" && repeated.notify.length === 0
+  && repeatedIncident.critical.includes("entdecken_feed") && repeatedIncident.critical.includes("build")
+  && nextIncident.notify.length === 1);
+const radarError = await checkState("2026-09-09T05:23:01Z", storedRow, {
+  env: { KD_MONITOR_RADAR_SCHEDULE_ENABLED: "true" },
+  radarRuns: [
+    { safe_status: "provider_error", vienna_day: "2026-09-08" },
+    { safe_status: "storage_error", vienna_day: "2026-09-09" },
+  ],
+});
+check("Radar-Fachfehler aus gespeicherten Abschlüssen bleiben kritisch",
+  radarError.critical.includes("radar_runs")
+  && radarError.incidents["radar:2026-09-08:provider_error"] === "radar_runs"
+  && formatPrivateOpsGitHub(radarError).markdown.includes("PROVIDER_ERROR, STORAGE_ERROR"));
 
 const githubReport = formatPrivateOpsGitHub(feedErrorRun);
 check("GitHub-Ausgabe enthält Fehlerannotation und verständliche Schrittzusammenfassung",

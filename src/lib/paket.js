@@ -12,7 +12,9 @@
    - Artikel-Referenzen werden gegen die EIGENE Mediathek neu abgeglichen
      (fremde IDs gelten hier nicht); Unauflösbares wird Rotlink.
    ============================================================ */
-import { norm, slugId, matchFilm } from "./match.js";
+import { norm, slugId } from "./match.js";
+import { kinoIdFuerNeuenEintrag, ordneSammlungsWerkZu } from "./libraryProjection.js";
+import { kanonischeStabileId } from "./mediathekSelection.js";
 import { TYP_GRUPPEN, tabVonTyp, hatDreieck, normalisiereTyp } from "./typen.js";
 import { MAX_LISTE, neueArtikelId, gleicheArtikelAb, mitBlogReferenzSchatten } from "./artikel.js";
 import { QUELLEN, quelleZuArray } from "./quellen.js";
@@ -108,7 +110,7 @@ export function parsePaket(text) {
 }
 
 /* ---------- Import Schritt 2: Analyse (Vorschau, nichts wird verändert) ----------
-   Pro Bereich: neu / schon vorhanden (Titel+Jahr-Match gegen die Mediathek).
+   Pro Bereich: neu / eindeutig vorhanden / Werkzuordnung ungeklärt.
    Artikel: vorhanden = gleicher Titel + gleicher Autor. */
 export function analysierePaket(paket, master, artikelListe) {
   const analyse = { autor: paket.autor, erstellt: paket.erstellt || null, quelle: paket.quelle || "unbekannt", bereiche: [] };
@@ -128,15 +130,21 @@ export function analysierePaket(paket, master, artikelListe) {
       const eintraege = roh
         .filter((f) => f && f.titel && TYP_GRUPPEN[b].includes(normalisiereTyp(f.typ)))
         .map((f) => {
-          const treffer = matchFilm(f.titel, f.jahr ?? null, master || []);
+          const zuordnung = ordneSammlungsWerkZu(f, master);
           return {
             eintrag: f,
-            status: treffer ? "vorhanden" : "neu",
-            trefferId: treffer ? treffer.id : null,
+            status: zuordnung.status === "matched" ? "vorhanden"
+              : zuordnung.status === "unmatched" ? "neu" : "unklar",
+            trefferId: zuordnung.status === "matched" ? zuordnung.match.id : null,
             anzeige: f.titel + (f.jahr ? " (" + f.jahr + ")" : "") + (f.bewertet_von && f.bewertet_von !== paket.autor ? " · bewertet von " + f.bewertet_von : ""),
           };
         });
-      if (eintraege.length) analyse.bereiche.push({ name: b, eintraege, neu: eintraege.filter((e) => e.status === "neu").length, vorhanden: eintraege.filter((e) => e.status === "vorhanden").length });
+      if (eintraege.length) analyse.bereiche.push({
+        name: b, eintraege,
+        neu: eintraege.filter((e) => e.status === "neu").length,
+        vorhanden: eintraege.filter((e) => e.status === "vorhanden").length,
+        unklar: eintraege.filter((e) => e.status === "unklar").length,
+      });
     }
   }
   return analyse;
@@ -148,15 +156,15 @@ export function analysierePaket(paket, master, artikelListe) {
 export function bauePaketUebernahme(analyse, gewaehlteBereiche, master, artikelListe) {
   const report = {
     uebernommen: {}, uebersprungen: {}, rotlinks: 0, verlinkt: 0,
-    schaetzungenQuarantiniert: 0,
+    schaetzungenQuarantiniert: 0, unklar: {},
   };
   const neueFilme = [];
-  const vergebeneIds = new Set((master || []).map((f) => f.id));
+  const vergebeneIds = new Set((master || []).map(kanonischeStabileId).filter(Boolean));
   const neueArtikel = [];
 
   for (const bereich of analyse.bereiche) {
     if (!gewaehlteBereiche.includes(bereich.name)) continue;
-    let uebernommen = 0, uebersprungen = 0;
+    let uebernommen = 0, uebersprungen = 0, unklar = 0;
 
     if (bereich.name === "artikel") {
       for (const { eintrag, status } of bereich.eintraege) {
@@ -183,6 +191,13 @@ export function bauePaketUebernahme(analyse, gewaehlteBereiche, master, artikelL
     } else {
       for (const { eintrag, status } of bereich.eintraege) {
         if (status === "vorhanden") { uebersprungen++; continue; } // Eigenes gewinnt immer
+        if (status === "unklar") { unklar++; continue; }
+        // Die Mediathek kann sich seit der Vorschau geändert haben; ebenso
+        // kann ein früherer Eintrag in diesem Import dasselbe Werk belegen.
+        const bestand = [...(master || []), ...neueFilme];
+        const aktuell = ordneSammlungsWerkZu(eintrag, bestand);
+        if (aktuell.status === "matched") { uebersprungen++; continue; }
+        if (aktuell.status !== "unmatched") { unklar++; continue; }
         /* Altvertrag der externen KI-Ingestion: Geschätztes stand in denselben
            Feldern wie echte Urteile und `geschaetzt` ging bei der Übernahme
            verloren. Solche Pakete dürfen weiterhin ihre TITEL importieren,
@@ -238,7 +253,8 @@ export function bauePaketUebernahme(analyse, gewaehlteBereiche, master, artikelL
           import_schaetzung: importSchaetzung || undefined,
           beschreibung: eintrag.beschreibung || undefined,
           art: eintrag.art || undefined,
-          film_at_id: eintrag.film_at_id ?? null,
+          film_at_id: normalisiereTyp(eintrag.typ) === "film"
+            ? kinoIdFuerNeuenEintrag(eintrag, bestand) : null,
           notiz: "", // Notizen sind privat — Pakete transportieren sie nicht
           status: "gesetzt",
           import_von: analyse.autor,
@@ -249,6 +265,7 @@ export function bauePaketUebernahme(analyse, gewaehlteBereiche, master, artikelL
     }
     report.uebernommen[bereich.name] = uebernommen;
     report.uebersprungen[bereich.name] = uebersprungen;
+    report.unklar[bereich.name] = unklar;
   }
   return { neueFilme, neueArtikel, report };
 }

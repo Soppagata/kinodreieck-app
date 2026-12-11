@@ -89,5 +89,62 @@ check("Ingestion-Prompt verbietet automatische Bewertungen",
 check("Ingestion-Prompt führt genau das kanonische Kategorienvokabular",
   BEWERTUNGSKATEGORIE_IDS.every((id) => prompt.includes(id)));
 
+const ausPaket = (bereich, ...filme) => parsePaket(JSON.stringify({
+  format: "kinodreieck-paket", version: 1, autor: "Test", bereiche: { [bereich]: filme },
+}));
+const film = { id: "spiegelbild", titel: "Spiegelbild", jahr: 2020, typ: "film" };
+const serie = { id: "spiegelbild_serie", titel: film.titel, jahr: film.jahr, typ: "serie" };
+const serienPaket = ausPaket("serien", serie);
+const nurFilm = analysierePaket(serienPaket, [film], []);
+check("Ein gleichnamiger Film mit gleichem Jahr blockiert keinen Serienimport",
+  nurFilm.bereiche[0].eintraege[0].status === "neu"
+  && bauePaketUebernahme(nurFilm, ["serien"], [film], []).neueFilme[0]?.typ === "serie");
+check("Die Paketvorschau bindet die Serie in beiden A/B-Reihenfolgen eindeutig",
+  [[film, serie], [serie, film]].every((master) =>
+    analysierePaket(serienPaket, master, []).bereiche[0].eintraege[0].trefferId === serie.id));
+
+const remake = { ...film, id: "spiegelbild_remake", jahr: 2021 };
+const remakePaket = ausPaket("filme", remake);
+const remakeVorschau = analysierePaket(remakePaket, [film], []);
+check("Remake im Folgejahr wird separat statt als vorhandenes Werk importiert",
+  remakeVorschau.bereiche[0].eintraege[0].status === "neu"
+  && bauePaketUebernahme(remakeVorschau, ["filme"], [film], []).neueFilme[0]?.jahr === 2021);
+
+const zweiterFilm = { ...film, id: "anderes_werk" };
+const filmPaket = ausPaket("filme", film);
+const zweierMaster = [film, zweiterFilm];
+const unklar = analysierePaket(filmPaket, zweierMaster, []);
+const unklareUebernahme = bauePaketUebernahme(unklar, ["filme"], zweierMaster, []);
+check("Mehrdeutige Titel werden weder als vorhandene ID markiert noch neu gespeichert",
+  unklar.bereiche[0].eintraege[0].status === "unklar"
+  && unklar.bereiche[0].eintraege[0].trefferId === null
+  && unklareUebernahme.neueFilme.length === 0 && unklareUebernahme.report.unklar.filme === 1);
+const neuOhneMaster = analysierePaket(filmPaket, [], []);
+check("Neue Mehrdeutigkeit zwischen Vorschau und Bestätigung verhindert den Write",
+  bauePaketUebernahme(neuOhneMaster, ["filme"], zweierMaster, []).neueFilme.length === 0);
+
+const mitImdb = { ...film, imdb_id: "tt0000123" };
+const idPaket = ausPaket("filme", { ...mitImdb, titel: "Übertragener Alternativtitel" });
+check("Starke externe ID erkennt bestätigten Eintrag mit abweichendem Titel",
+  analysierePaket(idPaket, [mitImdb], []).bereiche[0].eintraege[0].trefferId === film.id);
+check("Starke externe ID darf bekannten Werktyp oder Jahr nicht überstimmen",
+  [
+    { ...mitImdb, typ: "serie" },
+    { ...mitImdb, jahr: 2021 },
+    { ...mitImdb, tmdb_id: 12 },
+  ].every((masterEintrag, i) => {
+    const p = i < 2 ? idPaket : ausPaket("filme", { ...mitImdb, tmdb_id: 13 });
+    return analysierePaket(p, [masterEintrag], []).bereiche[0].eintraege[0].status === "unklar";
+  }));
+
+const filmAt = { ...film, film_at_id: 159028 };
+const filmAtPaket = ausPaket("filme", { ...filmAt, titel: "Nachweislich verknüpft" });
+check("Eindeutige film.at-ID übersteht abweichenden Titel und Zahlen-/Stringwechsel",
+  analysierePaket(filmAtPaket, [{ ...filmAt, film_at_id: "159028" }], []).bereiche[0].eintraege[0].trefferId === film.id);
+check("Paketimport bewahrt gute film.at-IDs für Filme, nicht für Serien",
+  bauePaketUebernahme(analysierePaket(filmAtPaket, [], []), ["filme"], [], []).neueFilme[0]?.film_at_id === filmAt.film_at_id
+  && bauePaketUebernahme(analysierePaket(ausPaket("serien", { ...serie, film_at_id: 159028 }), [], []), ["serien"], [], [])
+    .neueFilme[0]?.film_at_id === null);
+
 console.log(`\n${gruen}/${gesamt} Paket-Checks bestanden.`);
 if (gruen !== gesamt) process.exitCode = 1;

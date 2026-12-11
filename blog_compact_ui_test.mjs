@@ -54,7 +54,12 @@ const entry = `
       onRemoveReference:({rowId})=>setEditor(e=>({...e,references:e.references.filter(x=>x.rowId!==rowId).map((x,k)=>({...x,rank:k+1}))})),
       onPrivateSave:async()=>privateFails?{private:{status:"failed"},publication:{status:"not_requested"}}
         :{private:{status:"saved"},publication:{status:"not_requested",operationId:null}},
-      onPublish:async()=>fixtureOutcomes[saveOutcome],
+      onPublish:async({anonymousPublication})=>{
+        globalThis.blogRequestedAnonymous=anonymousPublication;
+        if(!["profile","anonymous","modeUnspecified"].includes(saveOutcome)) return fixtureOutcomes[saveOutcome];
+        return {private:{status:"saved"},publication:{status:"published",publicationId:"confirmed-publication",
+          ...(saveOutcome==="modeUnspecified"?{}:{authorMode:saveOutcome,author:saveOutcome==="profile"?"bestätigtes Profil":"Ohne Namensangabe"})}};
+      },
       onReferenceDecision:async()=>({status:"saved"}), onNavigateReference:({target})=>globalThis.blogNavigations.push(target),
       onOpenRedlinkForm:({articleId,rowId})=>{setRedlinkReturn(view);setRedlink({articleId:articleId||"article-1",rowId,status:"open",initial:{titel:"Star Wars: Synthetic Missing Story",jahr:1984,typ:"film"},errorCode:null});setView({area:view.area,mode:"redlink_form",articleId:articleId||"article-1",returnToken:"redlink"});},
       onCancelRedlinkForm:()=>setView(redlinkReturn||{area:"mine",mode:"list",articleId:null,returnToken:null}),
@@ -120,6 +125,35 @@ for (const [browserName, engine] of Object.entries({ chromium, webkit })) {
     assert.equal(await publishButton.isEnabled(), true);
     await publishButton.click();
     await focusedPage.locator(".kd-blog-local-notice").getByText("Privat gespeichert, Veröffentlichung fehlgeschlagen.").waitFor();
+    assert.equal(await focusedPage.locator(".kd-blog-notice").innerText(), "Privat gespeichert, Veröffentlichung fehlgeschlagen.");
+  });
+  const resultNotice = focusedPage.locator(".kd-blog-notice");
+  await check(`${browserName} 393px: Erstveröffentlichung mit Profil wird nicht als anonym bestätigt`, async () => {
+    await focusedPage.getByLabel("Anonym veröffentlichen").uncheck();
+    await focusedPage.evaluate(() => globalThis.blogSetSaveOutcome("profile"));
+    await namedPublishButton.click();
+    assert.equal(await resultNotice.innerText(), "Privat gespeichert und unter deinem Profilnamen veröffentlicht.");
+    assert.equal(await focusedPage.evaluate(() => globalThis.blogRequestedAnonymous), false);
+  });
+  await check(`${browserName} 393px: Erfolgsanzeige folgt ausschließlich dem bestätigten Autorenmodus`, async () => {
+    await focusedPage.evaluate(() => globalThis.blogSetSaveOutcome("anonymous"));
+    await namedPublishButton.click();
+    assert.equal(await resultNotice.innerText(), "Privat gespeichert und anonym veröffentlicht.");
+    assert.equal(await focusedPage.evaluate(() => globalThis.blogRequestedAnonymous), false);
+    await focusedPage.getByLabel("Anonym veröffentlichen").check();
+    await publishButton.click();
+    assert.equal(await resultNotice.innerText(), "Privat gespeichert und anonym veröffentlicht.");
+    assert.equal(await focusedPage.evaluate(() => globalThis.blogRequestedAnonymous), true);
+  });
+  await check(`${browserName} 393px: Ohne bestätigten Modus bleibt die Erfolgsmeldung neutral`, async () => {
+    await focusedPage.evaluate(() => globalThis.blogSetSaveOutcome("modeUnspecified"));
+    await publishButton.click();
+    assert.equal(await resultNotice.innerText(), "Privat gespeichert und veröffentlicht.");
+  });
+  await check(`${browserName} 393px: Unbestätigte Veröffentlichung bekommt keine Erfolgsmeldung`, async () => {
+    await focusedPage.evaluate(() => globalThis.blogSetSaveOutcome("unknown"));
+    await publishButton.click();
+    assert.equal(await resultNotice.innerText(), "Privat gespeichert. Ob die Veröffentlichung angekommen ist, wird geprüft.");
   });
   await focusedBrowser.close();
 }

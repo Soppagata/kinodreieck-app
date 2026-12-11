@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { appendFileSync } from "node:fs";
+import { afterProducerGrace, ENTDECKEN_STATE_PATH, readEntdeckenState, viennaDate } from "./entdecken-ops-state.mjs";
 
 /* Payloadfreier, ausschließlich lesender Private-Pilot-Check. Jeder einzelne
    Netzruf endet nach 20 Sekunden, der gesamte Lauf spätestens nach fünf
@@ -21,19 +22,15 @@ const CHECK_LABELS = Object.freeze({
   budget: "KI-Budgetgrenzen",
   purge: "Aufbewahrung",
   entdecken_feed: "Entdecken-Feed",
+  radar_runs: "Radar-Laufergebnisse",
   run: "Monitor-Lauf",
 });
 
-function viennaDate(now) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Europe/Vienna",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(now);
-}
+const RADAR_FAILURE_CODES = new Set(["provider_error", "storage_error", "forbidden", "unavailable", "timeout"]);
 
-function feedReport(row, today) {
+function feedReport(row, now) {
+  const today = viennaDate(now);
+  const afterGrace = afterProducerGrace(now);
   const status = typeof row?.status === "string" ? row.status : "";
   const refreshedOn = ISO_DATE.test(String(row?.refreshed_on || "")) ? row.refreshed_on : null;
   const validUntil = ISO_DATE.test(String(row?.valid_until || "")) ? row.valid_until : null;
@@ -55,16 +52,23 @@ function feedReport(row, today) {
     sourceCount: sourcesValid ? sourceIds.length : null,
   };
 
-  if (status === "error") {
-    return result("entdecken_feed", `FEED_ERROR_${lastErrorCode || "UNKNOWN"}`, extra);
-  }
-  if (status === "empty") return result("entdecken_feed", "FEED_EMPTY", extra);
-  if (status === "refreshing") return result("entdecken_feed", "FEED_REFRESHING", extra);
+  const report = (code, incidentKey = null) => ({
+    entry: result("entdecken_feed", code, extra), incidentKey,
+  });
+  const attemptKey = Number.isSafeInteger(row?.fence_token) && row.fence_token > 0
+    ? `entdecken:attempt:${row.fence_token}` : `entdecken:attempt:${lastAttemptOn || today}`;
+  if (status === "refreshing" && Date.parse(row.lease_expires_at) > now.getTime()) return report("FEED_REFRESHING");
+  if (lastAttemptOn !== today && afterGrace) return report("FEED_PRODUCER_MISSING", `entdecken:missing:${today}`);
+  if (status === "refreshing") return report("FEED_LEASE_EXPIRED", attemptKey);
+  if (status === "error") return report(`FEED_ERROR_${lastErrorCode || "UNKNOWN"}`, attemptKey);
+  if (status === "empty") return report("FEED_EMPTY", attemptKey);
   if (status !== "ready" || !refreshedOn || !validUntil || validUntil < refreshedOn
       || payloadFormat == null || !sourcesValid) {
-    return result("entdecken_feed", "FEED_CONTRACT_INVALID", extra);
+    return report("FEED_CONTRACT_INVALID", attemptKey);
   }
-  return result("entdecken_feed", validUntil < today ? "FEED_EXPIRED" : "OK", extra);
+  if (validUntil < today) return report("FEED_EXPIRED", attemptKey);
+  if (afterGrace && refreshedOn !== today) return report("FEED_TODAY_UNCONFIRMED", attemptKey);
+  return report("OK");
 }
 
 function reportExplanation(entry) {
@@ -72,6 +76,9 @@ function reportExplanation(entry) {
   if (entry.code === "PURGE_DUE") return `${entry.warningCount ?? 0} Datensätze sind zur Löschprüfung fällig.`;
   if (entry.code === "FEED_REFRESHING") return "Der Feed wird gerade aktualisiert; der Zustand ist noch nicht abschließend.";
   if (entry.code.startsWith("FEED_ERROR_")) return `Der letzte Feedversuch endete mit ${entry.code.slice("FEED_ERROR_".length)}.`;
+  if (entry.code.startsWith("RADAR_RUN_ERROR_")) {
+    return `Radar hat einen fachlichen Fehler gespeichert (${entry.failureCodes.join(", ")}).`;
+  }
   const explanations = {
     NOT_CONFIGURED: "Die benötigte GitHub-Environment-Konfiguration fehlt.",
     EXPECTED_MATRIX_NOT_CONFIGURED: "Für die gewählte Umgebung ist keine Sollmatrix definiert.",
@@ -85,6 +92,10 @@ function reportExplanation(entry) {
     DATABASE_UNAVAILABLE: "Der benötigte lesende Datenbankvertrag war nicht verfügbar.",
     FLAG_MATRIX_MISMATCH: "Die aktiven Betriebsschalter weichen von der Sollmatrix ab.",
     BUDGET_UNKNOWN: "Die serverseitigen KI-Budgetgrenzen waren nicht sicher bestimmbar.",
+    FEED_LEASE_EXPIRED: "Die Lease ist abgelaufen. Der Producer hat keinen Abschluss bestätigt.",
+    FEED_PRODUCER_MISSING: "Bis zum Ende der Karenz wurde kein Producer-Versuch für heute gespeichert.",
+    FEED_TODAY_UNCONFIRMED: "Ein aktueller gespeicherter Stand für den heutigen Versuch fehlt.",
+    RADAR_RUNS_UNAVAILABLE: "Die gespeicherten Radar-Laufergebnisse waren nicht lesbar.",
     FEED_UNAVAILABLE: "Der Entdecken-Feedzustand war nicht lesbar.",
     FEED_EMPTY: "Es ist kein gespeicherter Entdecken-Feed vorhanden.",
     FEED_EXPIRED: "Der gespeicherte Entdecken-Feed ist abgelaufen.",
@@ -115,6 +126,7 @@ export function formatPrivateOpsGitHub(output) {
       "",
       "Entdecken-Feed (nur Metadaten):",
       `- letzter Versuch: ${feed.lastAttemptOn || "unbekannt"}`,
+      ...(feed.lastErrorCode ? [`- letzter gespeicherter Fehler: ${feed.lastErrorCode}`] : []),
       `- zuletzt gespeichert: ${feed.refreshedOn || "unbekannt"}`,
       `- gültig bis: ${feed.validUntil || "unbekannt"}`,
       `- Format: ${feed.payloadFormat ?? "unbekannt"}; Quellenzahl: ${feed.sourceCount ?? "unbekannt"}`,
@@ -188,16 +200,27 @@ async function jsonFetch(fetchImpl, url, init = {}) {
   return { ok: response.ok, status: response.status, data };
 }
 
+// A caller with durable storage can pass the previous open keys. Keep health
+// independent of whether the same incident was reported by an earlier run.
+export function monitorIncidentTransition(previous, current) {
+  const alreadyOpen = new Set(previous);
+  return { open: Object.keys(current), notify: Object.keys(current).filter((key) => !alreadyOpen.has(key)) };
+}
+
 export async function runPrivateOpsCheck({
   env = process.env,
   fetchImpl = globalThis.fetch,
   now = () => new Date(),
 } = {}) {
   const reports = [];
+  const incidents = {};
   const critical = [];
-  const add = (entry, isCritical = false) => {
+  const add = (entry, isCritical = false, incidentKey = null) => {
     reports.push(entry);
-    if (isCritical && entry.code !== "OK" && entry.code !== "PURGE_DUE") critical.push(entry.id);
+    if (isCritical && entry.code !== "OK" && entry.code !== "PURGE_DUE") {
+      critical.push(entry.id);
+      if (incidentKey) incidents[incidentKey] = entry.id;
+    }
   };
   const base = String(env.KD_MONITOR_SUPABASE_URL || "").replace(/\/+$/, "");
   const serviceKey = String(env.KD_MONITOR_SERVICE_ROLE_KEY || "");
@@ -291,23 +314,45 @@ export async function runPrivateOpsCheck({
     }
   } catch { add(result("purge", "DATABASE_UNAVAILABLE"), true); }
 
+  const checkedAt = now();
   try {
     if (!base || !adminHeaders) add(result("entdecken_feed", "NOT_CONFIGURED"), true);
     else {
-      const response = await jsonFetch(
-        fetchImpl,
-        `${base}/rest/v1/kd_entdecken_daily_feed?select=status,refreshed_on,valid_until,last_attempt_on,last_error_code,payload&singleton=eq.true&limit=1`,
-        { headers: adminHeaders },
+      const row = await readEntdeckenState(
+        (path) => jsonFetch(fetchImpl, `${base}${path}`, { headers: adminHeaders }),
+        ENTDECKEN_STATE_PATH.replace("&singleton=", ",payload&singleton="),
       );
-      const row = Array.isArray(response.data) && response.data.length === 1 ? response.data[0] : null;
-      const entry = response.ok && row
-        ? feedReport(row, viennaDate(now()))
-        : result("entdecken_feed", "FEED_UNAVAILABLE");
-      add(entry, entry.code !== "FEED_REFRESHING");
+      if (!row) add(result("entdecken_feed", "FEED_UNAVAILABLE"), true);
+      else {
+        const { entry, incidentKey } = feedReport(row, checkedAt);
+        add(entry, entry.code !== "FEED_REFRESHING", incidentKey);
+      }
     }
   } catch { add(result("entdecken_feed", "FEED_UNAVAILABLE"), true); }
 
-  return { ok: critical.length === 0, reports, critical };
+  if (env.KD_MONITOR_RADAR_SCHEDULE_ENABLED === "true") {
+    try {
+      if (!base || !adminHeaders) add(result("radar_runs", "NOT_CONFIGURED"), true);
+      else {
+        // Include late outcomes from the preceding monitor interval.
+        const since = new Date(checkedAt.getTime() - 24 * 60 * 60_000).toISOString();
+        const response = await jsonFetch(fetchImpl,
+          `${base}/rest/v1/kd_radar_daily_runs?select=safe_status,vienna_day&terminal_at=gte.${since}&worker_status=eq.failed`,
+          { headers: adminHeaders });
+        if (!response.ok || !Array.isArray(response.data)
+            || response.data.some((row) => !RADAR_FAILURE_CODES.has(row?.safe_status) || !ISO_DATE.test(row?.vienna_day))) {
+          add(result("radar_runs", "RADAR_RUNS_UNAVAILABLE"), true);
+        } else {
+          const codes = [...new Set(response.data.map((row) => row.safe_status))].sort();
+          const code = codes.length ? `RADAR_RUN_ERROR_${codes[0]}` : "OK";
+          add(result("radar_runs", code, { failureCodes: codes.map(safeCode) }), true);
+          for (const row of response.data) incidents[`radar:${row.vienna_day}:${row.safe_status}`] = "radar_runs";
+        }
+      }
+    } catch { add(result("radar_runs", "RADAR_RUNS_UNAVAILABLE"), true); }
+  }
+
+  return { ok: critical.length === 0, reports, critical, incidents };
 }
 
 async function main() {

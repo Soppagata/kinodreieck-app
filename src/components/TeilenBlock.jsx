@@ -75,7 +75,12 @@ export function TeilenBlock({ master, artikel, autorName, saveAutorName, ueberne
     // dem Nutzer zeigen statt uncaught in die Konsole laufen zu lassen.
     try {
       const { neueFilme, neueArtikel, report: rep } = bauePaketUebernahme(analyse, importWahl, master || [], artikel || []);
-      if (!neueFilme.length && !neueArtikel.length) { setErr("Nichts übernommen — die gewählten Bereiche enthalten nur bereits Vorhandenes."); return; }
+      if (!neueFilme.length && !neueArtikel.length) {
+        setErr(Object.values(rep.unklar).some(Boolean)
+          ? "Nichts übernommen: Die Werkzuordnung ist nicht eindeutig."
+          : "Nichts übernommen: Die Titel sind bereits vorhanden.");
+        return;
+      }
       if (!await uebernehmePaket({ neueFilme, neueArtikel })) {
         throw new Error("bestätigtes Speichern fehlgeschlagen; die Vorschau bleibt erhalten.");
       }
@@ -215,12 +220,12 @@ export function TeilenBlock({ master, artikel, autorName, saveAutorName, ueberne
                   <input type="checkbox" checked={importWahl.includes(b.name)} onChange={() => toggle(importWahl, setImportWahl, b.name)} disabled={b.neu === 0} />
                   <strong>{BEREICH_LABELS[b.name]}</strong>
                 </label>
-                {" "}<span style={monoKlein}>{b.neu} neu{b.vorhanden ? " · " + b.vorhanden + " schon vorhanden (bleiben deine)" : ""}</span>
+                {" "}<span style={monoKlein}>{b.neu} neu{b.vorhanden ? " · " + b.vorhanden + " schon vorhanden (bleiben deine)" : ""}{b.unklar ? " · " + b.unklar + " unklar (werden nicht übernommen)" : ""}</span>
               </summary>
               <div style={{ padding: "6px 0 4px 22px", maxHeight: 220, overflowY: "auto" }}>
                 {b.eintraege.map((e, i) => (
                   <div key={i} style={{ fontFamily: "'Space Mono', monospace", fontSize: 12, padding: "2px 0", color: e.status === "neu" ? T.leinwandTief : T.rauch }}>
-                    {e.status === "neu" ? "+ " : "= "}{e.anzeige}{e.status === "vorhanden" ? " — übersprungen" : ""}
+                    {e.status === "neu" ? "+ " : e.status === "unklar" ? "? " : "= "}{e.anzeige}{e.status === "vorhanden" ? " — übersprungen" : e.status === "unklar" ? " — Werk nicht eindeutig" : ""}
                   </div>
                 ))}
               </div>
@@ -242,6 +247,9 @@ export function TeilenBlock({ master, artikel, autorName, saveAutorName, ueberne
           {Object.entries(report.uebernommen).filter(([, n]) => n > 0).map(([b, n]) => BEREICH_LABELS[b] + " " + n).join(" · ") || "nichts"}
           {Object.values(report.uebersprungen).some((n) => n > 0) && (
             <> — übersprungen (schon vorhanden): {Object.entries(report.uebersprungen).filter(([, n]) => n > 0).map(([b, n]) => BEREICH_LABELS[b] + " " + n).join(" · ")}</>
+          )}
+          {Object.values(report.unklar).some(Boolean) && (
+            <> · Werkzuordnung unklar, nicht übernommen: {Object.values(report.unklar).reduce((a, b) => a + b, 0)}</>
           )}
           {report.artikelDabei && (
             <><br />Artikel stehen auf „wartet" — Freigabe wie gewohnt im Blog. Verweise: {report.verlinkt} verknüpft, {report.rotlinks} offen (Rotlinks heilen automatisch, sobald passende Einträge entstehen).</>

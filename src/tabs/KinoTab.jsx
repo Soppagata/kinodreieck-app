@@ -1,7 +1,7 @@
 import { useState, useMemo, useEffect, useRef, useId } from "react";
 import { useRemoteStorageValue } from "../controllers/useRemoteStorageValue.js";
 import { T, btnStyle, inputStyle } from "../lib/tokens.js";
-import { matchFilm, norm } from "../lib/match.js";
+import { norm } from "../lib/match.js";
 import { istImAbo } from "../lib/kinos.js";
 import { store, K } from "../services/storage.js";
 import { ERROR_CODES } from "../services/errors.js";
@@ -11,7 +11,9 @@ import { KinoLinks } from "../components/KinoLinks.jsx";
 import { FilmForm } from "../components/EintragForm.jsx";
 import { filmwissenRechercheKennung } from "../lib/filmwissen.js";
 import { formatiereTermin } from "../lib/programm.js";
-import { filtereAktiveKinoPins } from "../lib/libraryProjection.js";
+import {
+  darfKinoManuellVerknuepfen, filtereAktiveKinoPins, kinoIdFuerNeuenEintrag, ordneKinoprogrammFilmZu,
+} from "../lib/libraryProjection.js";
 import { rankKinoProgramRecommendations } from "../lib/kinoRecommendations.js";
 import { formatPresentationDate } from "../lib/presentationDate.js";
 import { KINO_GENRE_FACTS } from "../data/kinoGenreFacts.js";
@@ -526,7 +528,7 @@ export function KinoTab({
               </h2>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {programm.demnaechst.map((n, i) => {
-                  const m = master ? matchFilm(n.t, n.j, master) : null;
+                  const m = ordneKinoprogrammFilmZu(n, master).status === "matched";
                   return (
                     <div key={i} style={{ fontFamily: "'Space Mono', monospace", fontSize: 13, color: T.leinwandTief, padding: "6px 2px", borderBottom: "1px solid " + T.saalHoch, display: "flex", gap: 10, flexWrap: "wrap" }}>
                       <span style={{ color: m ? T.wolfram : T.leinwand, flex: 1, minWidth: 160 }}>
@@ -546,7 +548,7 @@ export function KinoTab({
           {restNeutralGesamt > 0 && (
             <>
               <h2 style={{ fontFamily: "'Space Grotesk', sans-serif", fontWeight: 600, fontSize: "calc(15px * var(--kd-schriftfaktor, 1))", lineHeight: 1.4, letterSpacing: 0, textTransform: "none", color: T.rauch, margin: "26px 0 8px" }}>
-                Läuft auch{master ? ", nicht in deiner Liste" : ""} ({restGefiltert.length}{restGefiltert.length < restNeutralGesamt ? " von " + restNeutralGesamt : ""})
+                Läuft auch{master ? ", ohne eindeutige Mediathek-Zuordnung" : ""} ({restGefiltert.length}{restGefiltert.length < restNeutralGesamt ? " von " + restNeutralGesamt : ""})
               </h2>
               {restSichtbar.length < kinoMatches.rest.length && !zeigeAlles && (
                 <div style={{ marginBottom: 8, fontFamily: "'Space Mono', monospace", fontSize: 11, color: T.rauch }}>
@@ -670,7 +672,7 @@ function KompaktEintrag({
               initial={{
                 titel: pf.t, jahr: pf.j, quelle: "must_watch",
                 genre: genres.join(", "), begruendung: pf.b || "",
-                film_at_id: pf.film_at_id,
+                film_at_id: kinoIdFuerNeuenEintrag(pf, master),
               }}
               onAdd={(f) => addFilm(f)}
               onAddMitPrognose={addFilmMitPrognose}
@@ -705,13 +707,13 @@ function VerknuepfenSuche({ pf, master, updateFilm }) {
   const speichertRef = useRef(false);
   const nq = norm(q);
   const kandidaten = nq.length >= 2
-    ? master.filter((f) => !["musik", "sonstiges"].includes(f.typ || "film")
+    ? master.filter((f) => darfKinoManuellVerknuepfen(pf, f, master)
         && (norm(f.titel).includes(nq) || norm(f.originaltitel || "").includes(nq))).slice(0, 6)
     : [];
   const verknuepfe = async (f) => {
-    if (speichertRef.current) return;
+    if (speichertRef.current || !darfKinoManuellVerknuepfen(pf, f, master)) return;
     const changes = {};
-    if (pf.film_at_id) changes.film_at_id = pf.film_at_id;
+    changes.film_at_id = typeof pf.film_at_id === "string" ? pf.film_at_id.trim() : pf.film_at_id;
     if (titelUebernehmen && norm(pf.t) !== norm(f.titel)) {
       changes.titel = pf.t; // deutscher Verleihtitel wird Anzeige-Titel
       // Der bisherige Titel bleibt als Originaltitel erhalten — außer dort
