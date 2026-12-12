@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runEntdeckenDailyRefresh } from "./supabase/functions/entdecken-daily-task/runner.js";
+import { createWikidataResolver } from "./supabase/functions/entdecken-daily-task/wikidataResolver.js";
 import {
   ENTDECKEN_FLIXPATROL_BATCH_MODE,
   ENTDECKEN_FLIXPATROL_DAILY_FEED_FORMAT,
@@ -306,6 +309,81 @@ const response = createEntdeckenDailyResponse({
 }, cold.adapter.telemetry());
 assert.equal(response.flixpatrolGenreRequests, 1);
 assert.equal(response.flixpatrolKeywordRequests, 1);
+// Run the actual workflow parser against responses produced by the scheduled
+// runner and the same Wikidata telemetry wiring as the Edge handler.
+const workflow = readFileSync(".github/workflows/entdecken-six-day.yml", "utf8");
+const parserSource = workflow.match(/node -e '([\s\S]+?)' "\$response_file"/)?.[1];
+assert.ok(parserSource);
+const parseWorkflowResponse = new Function("require", "process", parserSource);
+function workflowOutcome(body) {
+  const rejected = new Error("workflow contract rejected");
+  let outcome;
+  try {
+    parseWorkflowResponse(() => ({ readFileSync: () => JSON.stringify(body) }), {
+      argv: ["node", "synthetic-response"],
+      stdout: { write: (value) => { outcome = value; } },
+      exit: (code) => { rejected.code = code; throw rejected; },
+    });
+  } catch (error) {
+    if (error !== rejected) throw error;
+    return `exit-${rejected.code}`;
+  }
+  return outcome;
+}
+
+async function scheduledResponse(wikidataMode) {
+  const { adapter } = createHarness();
+  const resolver = createWikidataResolver({
+    now: () => checkedAt, maxUnknownItems: 12, serialPauseMs: 0,
+    async fetchImpl(rawUrl) {
+      const url = new URL(rawUrl);
+      assert.equal(url.hostname, "www.wikidata.org");
+      if (wikidataMode === "rate_limited") return new Response(null, { status: 429 });
+      if (url.pathname.endsWith("/search/items")) {
+        return Response.json({ results: [{ id: "Q123", "display-label": { value: url.searchParams.get("q") } }] });
+      }
+      assert.ok(url.pathname.endsWith("/entities/items/Q123"));
+      return Response.json({ id: "Q123", type: "item", statements: {} });
+    },
+  });
+  let persisted;
+  const result = await runEntdeckenDailyRefresh({ adapter, repository: {
+    async claimRefresh() {
+      return { today, isoWeek: "2026-W37", feedEnabled: true, requestMode: "scheduled", refresh: true,
+        fenceToken: 117, attemptCount: 1, maxAttempts: 1 };
+    },
+    async loadSources() { return sources; },
+    async enrichPublicItems(items) { return wikidataMode === "disabled" ? [] : resolver.resolve(items); },
+    async saveFeed(feed) { persisted = structuredClone(feed); },
+    async readFeed({ fenceToken }) {
+      return { ok: true, status: "verified", feed: persisted, fenceToken,
+        provenance: { itemCount: 50, sourceCount: 5, sourceIds: persisted.sourceIds, rightsStatus: "owner_private" } };
+    },
+    async markFailure({ code }) { assert.fail(`unexpected ${code}`); },
+  } });
+  assert.equal(result.refresh.status, "refreshed");
+  assert.equal(result.writes, 1);
+  assert.equal(result.feedReadback.itemCount, 50);
+  return createEntdeckenDailyResponse(result, { ...adapter.telemetry(), wikidataRequests: resolver.telemetry().requests });
+}
+
+const withoutWikidata = await scheduledResponse("disabled");
+const oneWikidataRequest = await scheduledResponse("rate_limited");
+const maxWikidataRequests = await scheduledResponse("cold");
+assert.deepEqual(oneWikidataRequest.feed, withoutWikidata.feed);
+assert.deepEqual(maxWikidataRequests.feedReadback, withoutWikidata.feedReadback);
+assert.equal(oneWikidataRequest.wikidataRequests, 1);
+assert.equal(maxWikidataRequests.wikidataRequests, 24);
+assert.equal(workflowOutcome(withoutWikidata), "refreshed");
+assert.equal(workflowOutcome(oneWikidataRequest), "refreshed");
+assert.equal(workflowOutcome(maxWikidataRequests), "refreshed");
+assert.equal(workflowOutcome({ ...maxWikidataRequests, wikidataRequests: 25 }), "exit-5");
+assert.equal(workflowOutcome({ ...maxWikidataRequests, searchRequests: 1 }), "exit-3");
+assert.equal(workflowOutcome({ ...maxWikidataRequests, providerRequests: 1 }), "exit-3");
+assert.equal(workflowOutcome({ ...maxWikidataRequests, sourceRequests: 15 }), "exit-3");
+assert.equal(workflowOutcome({ ...maxWikidataRequests, feedReadback: { ...maxWikidataRequests.feedReadback, itemCount: 49 } }), "exit-4");
+console.log("Scheduled Format 9: v93 responses with 0, 1 and 24 Wikidata GETs accepted; invalid contract rejected");
+
 const session = Object.freeze({ mode: "account", state: "ready", account: { id: "account-1" }, capabilities: { remoteStorage: true } });
 const service = createEntdeckenDailyFeedService({
   config: { entdeckenDailyFeedEnabled: true, supabaseUrl: "https://example.supabase.co", supabasePublishableKey: "public" },
