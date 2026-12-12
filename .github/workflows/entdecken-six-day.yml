@@ -97,6 +97,11 @@ jobs:
               "refreshed", "not_due", "outside_window", "in_progress", "held", "failed",
             ]);
             const format9 = body?.feed?.format === 9;
+            // v93 limits optional ÖFI enrichment to 12 items, each with at most
+            // one Wikidata search and one entity GET. This is separate from KI/search and source quotas.
+            const maxWikidataRequests = format9 && body?.refresh?.status === "refreshed" ? 12 * 2 : 0;
+            if (!Number.isInteger(body?.wikidataRequests) || body.wikidataRequests < 0
+                || body.wikidataRequests > maxWikidataRequests) process.exit(5);
             const vocabularyCountsValid = format9
               ? Number.isInteger(body?.flixpatrolGenreRequests) && body.flixpatrolGenreRequests >= 0 && body.flixpatrolGenreRequests <= 1
                 && Number.isInteger(body?.flixpatrolKeywordRequests) && body.flixpatrolKeywordRequests >= 0 && body.flixpatrolKeywordRequests <= 1
@@ -116,7 +121,6 @@ jobs:
               && Number.isInteger(body?.sourceRequests) && body.sourceRequests >= 0
               && body.sourceRequests <= (format9 ? 14 : 32)
               && body.sourceRequests === body.publicSourceRequests + body.flixpatrolRequests
-              && Number.isInteger(body?.wikidataRequests) && body.wikidataRequests === 0
               && Number.isInteger(body?.writes) && body.writes >= 0 && body.writes <= 1;
             if (!body || body.ok !== true || !statuses.has(body.status)
                 || !modes.has(body.responseMode) || !countsValid
@@ -179,11 +183,16 @@ jobs:
             } else process.exit(4);
           ' "$response_file")"; then
             :
-          elif [ "$?" -eq 2 ]; then
-            finish_uncertain response_lost
-            exit 0
           else
-            echo "::error::Entdecken lieferte keinen gueltigen providerfreien Produktvertrag."
+            parser_exit="$?"
+            case "$parser_exit" in
+              2)
+                finish_uncertain response_lost
+                exit 0
+                ;;
+              5) echo "::error::Entdecken: Wikidata-Zaehler verletzt die Grenze des Antwortvertrags." ;;
+              *) echo "::error::Entdecken lieferte keinen gueltigen providerfreien Produktvertrag (Pruefstufe ${parser_exit})." ;;
+            esac
             exit 1
           fi
 
